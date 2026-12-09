@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: keeper2-bosscitybd2
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: node index.js
+    healthCheckPath: /
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: MC_HOST
+        value: bosscitybd2.aternos.me
+      - key: MC_PORT
+        value: "28759"
+      - key: BOT_NAME
+        value: Nabil
