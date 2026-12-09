@@ -1,0 +1,36 @@
+# ViaProxy configuration for keeper2-bosscitybd2.
+# start.sh copies this file next to ViaProxy.jar before launching it,
+# and CLI args in start.sh override bind/target/version.
+# Bot Nabil connects locally as 1.21.11; proxy translates up toward
+# bosscitybd2 (PaperMC 26.4). ViaProxy v3.4.14 supports up to 26.3;
+# 26.4 currently falls back to Auto Detect until ViaProxy updates.
+bind-address: 127.0.0.1:25568
+target-address: bosscitybd2.aternos.me:28759
+target-version: 26.4
+connect-timeout: 30000
+proxy-online-mode: false
+auth-method: NONE
+minecraft-account-index: 0
+betacraft-auth: false
+backend-proxy-url: ''
+backend-haproxy: false
+frontend-haproxy: false
+chat-signing: true
+compression-threshold: 256
+allow-beta-pinging: false
+ignore-protocol-translation-errors: false
+suppress-client-protocol-errors: false
+allow-legacy-client-passthrough: false
+bungeecord-player-info-passthrough: false
+rewrite-handshake-packet: true
+rewrite-transfer-packets: true
+custom-motd: ''
+custom-favicon-path: ''
+resource-pack-url: ''
+wildcard-domain-handling: NONE
+simple-voice-chat-support: false
+fix-fabric-particle-api: true
+fake-accept-resource-packs: false
+skip-config-state-packet-queue: false
+log-ips: true
+log-client-status-requests: false

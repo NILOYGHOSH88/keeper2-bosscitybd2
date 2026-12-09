@@ -1,1 +1,16 @@
-{"dependencies":{"mineflayer":"4.39.0"},"description":"Single keeper bot (Nabil) for bosscitybd2.aternos.me:28759 — separate Render free web service with health endpoint.","engines":{"node":">=18"},"license":"ISC","main":"index.js","name":"keeper2-bosscitybd2","scripts":{"start":"node index.js"},"version":"1.0.0"}
+{
+  "dependencies": {
+    "mineflayer": "4.39.0"
+  },
+  "description": "Single keeper bot (Nabil) for bosscitybd2.aternos.me:28759 via local ViaProxy (1.21.11 -> server version) \u2014 separate Render free web service with health endpoint.",
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "ISC",
+  "main": "index.js",
+  "name": "keeper2-bosscitybd2",
+  "scripts": {
+    "start": "bash start.sh"
+  },
+  "version": "1.1.0"
+}

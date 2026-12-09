@@ -21,3 +21,22 @@ empty. Does **not** touch the old city server or `minehut-bots-fra`.
 
 Bot retries forever: version rotation 1.21.11→1.20.1 until one spawns,
 then 60s reconnect with the working version. No chat, gentle anti-AFK.
+
+## Update 2026-12-09 — ViaProxy translation (v1.1.0)
+Direct connects were kicked `outdated_client` for 1.21.11/1.21.4/1.21.1/
+1.20.4/1.20.1 (server ViaBackwards not translating on PaperMC 26.4).
+Now same pattern as old city: `start.sh` downloads Temurin JRE 21 +
+latest ViaProxy.jar into `vendor/`, runs ViaProxy on 127.0.0.1:25568
+(target `bosscitybd2.aternos.me:28759`, `TARGET_VERSION=26.4`), and
+`index.js` connects to the proxy as 1.21.11. Start command is now
+`bash start.sh` (update Render dashboard / blueprint accordingly).
+
+**Blocker:** ViaProxy latest v3.4.14 (2026-09-27) supports up to
+Minecraft 26.3 (protocol 777); 26.4 (protocol 778, released 8 Dec 2026,
+changed login protocol) is not yet supported by ViaProxy/ViaVersion.
+With `TARGET_VERSION=26.4` ViaProxy logs "Invalid target server
+version. Defaulting to auto detect." — translation to a 26.4 server
+will only work after ViaProxy adds 26.4; `start.sh` always pulls the
+latest release, so redeploy then. Alternatives until then: run
+bosscitybd2 on 26.3 (bot joins via ViaProxy; 26.4 client cannot), or
+wait for ViaProxy 26.4 support.

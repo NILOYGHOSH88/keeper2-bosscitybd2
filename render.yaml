@@ -4,14 +4,16 @@ services:
     runtime: node
     plan: free
     buildCommand: npm install
-    startCommand: node index.js
+    startCommand: bash start.sh
     healthCheckPath: /
     envVars:
       - key: NODE_ENV
         value: production
-      - key: MC_HOST
-        value: bosscitybd2.aternos.me
-      - key: MC_PORT
-        value: "28759"
       - key: BOT_NAME
         value: Nabil
+      - key: BOT_VERSION
+        value: 1.21.11
+      - key: TARGET_ADDRESS
+        value: bosscitybd2.aternos.me:28759
+      - key: TARGET_VERSION
+        value: "26.4"
