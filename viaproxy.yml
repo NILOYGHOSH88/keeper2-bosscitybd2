@@ -2,11 +2,10 @@
 # start.sh copies this file next to ViaProxy.jar before launching it,
 # and CLI args in start.sh override bind/target/version.
 # Bot Nabil connects locally as 1.21.11; proxy translates up toward
-# bosscitybd2 (PaperMC 26.4). ViaProxy v3.4.14 supports up to 26.3;
-# 26.4 currently falls back to Auto Detect until ViaProxy updates.
+# bosscitybd2 (PaperMC 26.3 since 2026-12-10 reinstall).
 bind-address: 127.0.0.1:25568
 target-address: bosscitybd2.aternos.me:28759
-target-version: 26.4
+target-version: 26.3
 connect-timeout: 30000
 proxy-online-mode: false
 auth-method: NONE

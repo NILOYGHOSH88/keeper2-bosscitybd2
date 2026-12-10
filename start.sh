@@ -42,7 +42,7 @@ trap cleanup EXIT INT TERM
 # (Render health check + UptimeRobot). It retries connecting to the
 # proxy until ViaProxy is up.
 echo "[start] starting keeper bot + health server on PORT=${PORT:-10000}"
-node --max-old-space-size=128 index.js &
+node --max-old-space-size=96 index.js &
 PIDS+=($!)
 BOT_PID=$!
 
@@ -91,10 +91,19 @@ echo "[start] ViaProxy jar: $(du -h "$JAR" | cut -f1)"
 cp -f viaproxy.yml "$PROXY_DIR/viaproxy.yml"
 
 echo "[start] launching ViaProxy (target ${TARGET_ADDRESS}, version ${TARGET_VERSION})..."
+# Supervise ViaProxy: if it dies (e.g. OOM at too-small heap) the bot
+# would loop on ECONNREFUSED forever while health stays "ok". Restart
+# it with a short backoff and surface its last log lines each time.
 (
   cd "$PROXY_DIR"
-  exec "$JAVA_BIN" -Xms64M -Xmx192M -XX:+UseSerialGC -jar ViaProxy.jar cli --bind-address "127.0.0.1:${PROXY_PORT}" --target-address "${TARGET_ADDRESS}" --target-version "${TARGET_VERSION}" --proxy-online-mode false --auth-method NONE --connect-timeout 30000
-) > "$PROXY_DIR/viaproxy.log" 2>&1 &
+  while true; do
+    "$JAVA_BIN" -Xms64M -Xmx256M -XX:+UseSerialGC -jar ViaProxy.jar cli --bind-address "127.0.0.1:${PROXY_PORT}" --target-address "${TARGET_ADDRESS}" --target-version "${TARGET_VERSION}" --proxy-online-mode false --auth-method NONE --connect-timeout 30000 >> "$PROXY_DIR/viaproxy.log" 2>&1
+    echo "[start] ViaProxy exited rc=$?; last log lines:" >&2
+    tail -15 "$PROXY_DIR/viaproxy.log" >&2 || true
+    echo "[start] restarting ViaProxy in 10s" >&2
+    sleep 10
+  done
+) &
 PIDS+=($!)
 
 echo "[start] waiting for ViaProxy on 127.0.0.1:${PROXY_PORT}..."

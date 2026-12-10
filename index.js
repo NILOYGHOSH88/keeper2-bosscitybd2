@@ -26,16 +26,17 @@ const PORT = parseInt(process.env.PROXY_PORT || process.env.VIAPROXY_PORT || '25
 const USERNAME = process.env.BOT_NAME || 'Nabil';
 const VERSION = process.env.BOT_VERSION || '1.21.11';
 
-// House area (placed 2026-12-09): house1 -279,67,-29  house2 -267,67,-29
-const HOME = { x: -273, z: -29 };
+// House area (rebuilt 2026-12-10 on 26.3): house1 6,62,6  house2 18,62,6
+// world spawn 10,67,18
+const HOME = { x: 12, z: 10 };
 const HOME_RADIUS = 40;
 const WAYPOINTS = [
-  { x: -275, z: -25 }, // in front of house 1
-  { x: -263, z: -25 }, // in front of house 2
-  { x: -273, z: -18 }, // yard between / south of houses
-  { x: -273, z: -40 }, // north side
-  { x: -285, z: -29 },
-  { x: -261, z: -29 },
+  { x: 8, z: 14 },   // in front of house 1
+  { x: 20, z: 14 },  // in front of house 2
+  { x: 14, z: 20 },  // yard south of houses, near spawn
+  { x: 12, z: 0 },   // north side
+  { x: 2, z: 10 },
+  { x: 24, z: 10 },
 ];
 const CHAT_LINES = [
   'Assalamu alaikum! Kemon acho?',
@@ -49,12 +50,13 @@ const FOOD_NAMES = ['cooked_beef', 'cooked_porkchop', 'cooked_chicken', 'cooked_
 let state = 'starting';
 let attempt = 0;
 let connecting = false; // single connection only
+let lastError = '-';
 
 // Tiny health endpoint for Render + UptimeRobot keep-awake pings.
 const httpPort = parseInt(process.env.PORT || '10000', 10);
 http.createServer((req, res) => {
   res.writeHead(200, { 'Content-Type': 'text/plain' });
-  res.end(`ok keeper2 state=${state} attempt=${attempt} version=${VERSION} via=${HOST}:${PORT}\n`);
+  res.end(`ok keeper2 state=${state} attempt=${attempt} version=${VERSION} via=${HOST}:${PORT} last=${lastError}\n`);
 }).listen(httpPort, () => log('health server on port ' + httpPort));
 
 function log(...a) { console.log(new Date().toISOString(), ...a); }
@@ -70,38 +72,58 @@ function connect() {
   log(`connect attempt ${attempt} as ${USERNAME} -> ViaProxy ${HOST}:${PORT} version=${VERSION} (target bosscitybd2.aternos.me:28759)`);
   let spawned = false;
   let settled = false;
-  let kicked = false;
+  let longCooldown = false;
   let stopBehaviour = null;
   const bot = mineflayer.createBot({
     host: HOST, port: PORT, username: USERNAME, auth: 'offline', version: VERSION,
     checkTimeoutInterval: 60 * 1000,
   });
 
+  function finish(reason) {
+    if (settled) return; settled = true;
+    connecting = false;
+    state = 'disconnected';
+    clearTimeout(spawnTimeout);
+    if (stopBehaviour) stopBehaviour();
+    // Ban-safe pacing: never churn. Only throttle/ban/whitelist kicks get
+    // the long cool-down; a plain "target unreachable" kick while Aternos
+    // is offline must retry in 60s or the bot misses the short window
+    // after the owner presses Start (auto-stop takes only minutes).
+    const wait = longCooldown ? 5 * 60 * 1000 : 60 * 1000;
+    log(`disconnected (${reason}); reconnect in ${wait / 1000}s`);
+    setTimeout(connect, wait);
+  }
+
   const spawnTimeout = setTimeout(() => {
-    if (!spawned) { log('spawn timeout 90s, retrying'); try { bot.quit(); } catch (e) {} }
+    if (spawned) return;
+    log('spawn timeout 90s, retrying');
+    lastError = 'spawn-timeout';
+    try { bot.quit(); } catch (e) {}
+    // quit() on a half-open login may never emit 'end' — force-settle
+    // so the reconnect loop can never wedge on a hanging proxy.
+    setTimeout(() => finish('spawn-timeout'), 10000);
   }, 90000);
 
   bot.once('login', () => log('LOGIN ok version=' + VERSION));
   bot.once('spawn', () => {
     spawned = true;
     state = 'spawned';
+    lastError = '-';
     clearTimeout(spawnTimeout);
     log('SPAWN OK version=' + VERSION + ' pos=' + bot.entity.position.toString());
     stopBehaviour = startHumanBehaviour(bot);
   });
-  bot.on('kicked', (r) => { kicked = true; log('KICKED:', String(r).slice(0, 500)); });
-  bot.on('error', (e) => log('ERROR:', e && e.message));
-  bot.once('end', (reason) => {
-    if (settled) return; settled = true;
-    connecting = false;
-    state = 'disconnected';
-    clearTimeout(spawnTimeout);
-    if (stopBehaviour) stopBehaviour();
-    // Ban-safe pacing: never churn. Kick/throttle -> long cool-down.
-    const wait = kicked ? 5 * 60 * 1000 : 60 * 1000;
-    log(`disconnected (${reason}); reconnect in ${wait / 1000}s`);
-    setTimeout(connect, wait);
+  bot.on('kicked', (r) => {
+    const text = String(r).slice(0, 500);
+    lastError = 'kicked:' + text.replace(/\s+/g, ' ').slice(0, 160);
+    if (/throttl|too fast|banned|whitelist|not whitelisted/i.test(text)) longCooldown = true;
+    log('KICKED:', text);
   });
+  bot.on('error', (e) => {
+    lastError = 'error:' + String(e && e.message).replace(/\s+/g, ' ').slice(0, 160);
+    log('ERROR:', e && e.message);
+  });
+  bot.once('end', (reason) => finish(reason));
 }
 
 // ---------------- human-like activity ----------------
