@@ -24,7 +24,10 @@ JRE_DIR="$VENDOR_DIR/jre"
 VIAPROXY_PINNED="${VIAPROXY_VERSION:-3.4.14}"
 PROXY_PORT="${VIAPROXY_PORT:-25568}"
 TARGET_ADDRESS="${TARGET_ADDRESS:-bosscitybd2.aternos.me:28759}"
-TARGET_VERSION="${TARGET_VERSION:-26.4}"
+TARGET_VERSION="${TARGET_VERSION:-26.3}"
+# Server moved 26.4 -> 26.3 on 2026-12-10; a stale 26.4 env var on
+# Render would break ViaProxy translation, so force 26.3.
+[ "$TARGET_VERSION" = "26.4" ] && TARGET_VERSION="26.3"
 
 mkdir -p "$PROXY_DIR"
 PIDS=()
@@ -39,7 +42,7 @@ trap cleanup EXIT INT TERM
 # (Render health check + UptimeRobot). It retries connecting to the
 # proxy until ViaProxy is up.
 echo "[start] starting keeper bot + health server on PORT=${PORT:-10000}"
-node index.js &
+node --max-old-space-size=128 index.js &
 PIDS+=($!)
 BOT_PID=$!
 
@@ -90,7 +93,7 @@ cp -f viaproxy.yml "$PROXY_DIR/viaproxy.yml"
 echo "[start] launching ViaProxy (target ${TARGET_ADDRESS}, version ${TARGET_VERSION})..."
 (
   cd "$PROXY_DIR"
-  exec "$JAVA_BIN" -Xmx320M -jar ViaProxy.jar cli --bind-address "127.0.0.1:${PROXY_PORT}" --target-address "${TARGET_ADDRESS}" --target-version "${TARGET_VERSION}" --proxy-online-mode false --auth-method NONE --connect-timeout 30000
+  exec "$JAVA_BIN" -Xms64M -Xmx192M -XX:+UseSerialGC -jar ViaProxy.jar cli --bind-address "127.0.0.1:${PROXY_PORT}" --target-address "${TARGET_ADDRESS}" --target-version "${TARGET_VERSION}" --proxy-online-mode false --auth-method NONE --connect-timeout 30000
 ) > "$PROXY_DIR/viaproxy.log" 2>&1 &
 PIDS+=($!)
 
