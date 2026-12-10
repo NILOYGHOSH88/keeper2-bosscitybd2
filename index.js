@@ -67,15 +67,26 @@ let state = 'starting';
 let attempt = 0;
 let connecting = false; // single connection only
 let lastError = '-';
+let diag = '-'; // spawn / pre-first-move position+yaw+pitch, for diagnosis
 
 // Tiny health endpoint for Render + UptimeRobot keep-awake pings.
 const httpPort = parseInt(process.env.PORT || '10000', 10);
 http.createServer((req, res) => {
   res.writeHead(200, { 'Content-Type': 'text/plain' });
-  res.end(`ok keeper2 state=${state} attempt=${attempt} version=${VERSION} via=${HOST}:${PORT} last=${lastError}\n`);
+  res.end(`ok keeper2 state=${state} attempt=${attempt} version=${VERSION} via=${HOST}:${PORT} last=${lastError} diag=${diag}\n`);
 }).listen(httpPort, () => log('health server on port ' + httpPort));
 
 function log(...a) { console.log(new Date().toISOString(), ...a); }
+// Compact position/rotation snapshot for logs + health diag= field.
+// Non-finite values show as-is (NaN/Infinity) — that is the point:
+// Paper's "Invalid move player packet" means exactly that was sent.
+function fmtDiag(bot, label) {
+  const e = bot && bot.entity;
+  if (!e || !e.position) return label + ':no-entity';
+  const f = (n) => (typeof n === 'number' ? n.toFixed(2) : String(n));
+  return `${label}:pos=${f(e.position.x)},${f(e.position.y)},${f(e.position.z)}`
+    + ` yaw=${f(e.yaw)} pitch=${f(e.pitch)} ground=${e.onGround}`;
+}
 console.error = () => {}; // minecraft-protocol dumps full stacks; our ERROR line covers it
 const rand = (min, max) => min + Math.random() * (max - min);
 const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
@@ -161,7 +172,8 @@ function connect() {
   function enterRealWorld() {
     state = 'spawned';
     lastError = '-';
-    log('SPAWN OK (real world) version=' + VERSION + ' pos=' + bot.entity.position.toString());
+    diag = fmtDiag(bot, 'spawn');
+    log('SPAWN OK (real world) version=' + VERSION + ' ' + diag);
     if (!stopBehaviour) stopBehaviour = startHumanBehaviour(bot);
     scheduleRecycle();
   }
@@ -235,11 +247,33 @@ function connect() {
 function startHumanBehaviour(bot) {
   let alive = true;
   let target = null;          // {x,z} current walk goal
-  // settle: stand perfectly still after spawn while chunks load.
-  // Moving/looking before the spawn chunk settles produced Paper's
-  // "Invalid move player packet" kick ~9s after join (2026-12-10).
-  let mode = 'settle';        // settle | idle | walk
-  let modeUntil = Date.now() + 20000;
+  // Movement safety, round 2 (2026-12-10): bot joined 12:54:30 and
+  // was kicked 12:54:49 "Invalid move player packet received" —
+  // ~19s in, exactly when the old 20s settle ended and the first
+  // lookAround() fired a full random-turn bot.look(yaw,pitch,false).
+  // Paper sends that kick when a move packet carries a non-finite
+  // position/rotation. Suspects: mineflayer's smooth (force=false)
+  // look interpolation, a non-finite/out-of-range spawn yaw/pitch
+  // coming through ViaProxy translation, or physics simulating a
+  // fall through a not-yet-loaded spawn chunk. So now, in order:
+  //  1. settle 30s: physics OFF, no controls, no look, no swing —
+  //     nothing that can emit a move packet while chunks load.
+  //  2. require position stable across 10 ticks (4s) AND the block
+  //     below loaded before anything moves (max wait 75s).
+  //  3. probe: ONE tiny look change (+0.05 rad) from the current
+  //     yaw/pitch via bot.look(yaw,pitch,true) — force=true, no
+  //     smooth interpolation — then wait 6s. Surviving the probe
+  //     proves rotation packets are accepted.
+  //  4. only then idle/walk, with turn rate clamped per tick and
+  //     small look deltas instead of random full turns.
+  // A server teleport ('forcedMove') restarts the settle.
+  let mode = 'settle';        // settle | probe | idle | walk
+  let settleStart = Date.now();
+  let modeUntil = settleStart + 30000;
+  let stableTicks = 0;
+  let lastPos = null;
+  let lastGood = null;        // last finite {x,y,z,yaw,pitch}
+  let walkForwardAt = 0;      // look first, forward a tick later
   let sprinting = false;
   let sneaking = false;
   let lastChat = Date.now();
@@ -259,18 +293,57 @@ function startHumanBehaviour(bot) {
     const p = pos();
     return p && Number.isFinite(p.x) && Number.isFinite(p.y) && Number.isFinite(p.z);
   }
+  function rotFinite() {
+    return Number.isFinite(bot.entity.yaw) && Number.isFinite(bot.entity.pitch);
+  }
+  const wrapYaw = (y) => {
+    let w = y % (Math.PI * 2);
+    if (w > Math.PI) w -= Math.PI * 2;
+    if (w < -Math.PI) w += Math.PI * 2;
+    return w;
+  };
+  const clampPitch = (p) => Math.max(-1.4, Math.min(1.4, p));
+
+  // Sanitise the entity itself: mineflayer's physics loop sends
+  // position_look from bot.entity every tick, so a non-finite
+  // spawn yaw/pitch (ViaProxy translation suspect) would poison
+  // every packet even if we never call bot.look. Restore the last
+  // known-good values, or 0/0 if we have none yet.
+  function sanitiseEntity() {
+    if (!bot.entity) return;
+    if (!rotFinite()) {
+      log('WARN non-finite rotation ' + fmtDiag(bot, 'bad-rot') + '; resetting');
+      bot.entity.yaw = lastGood ? lastGood.yaw : 0;
+      bot.entity.pitch = lastGood ? lastGood.pitch : 0;
+    } else {
+      bot.entity.yaw = wrapYaw(bot.entity.yaw);
+      bot.entity.pitch = clampPitch(bot.entity.pitch);
+    }
+    if (!posFinite() && lastGood) {
+      log('WARN non-finite position ' + fmtDiag(bot, 'bad-pos') + '; restoring last good');
+      bot.entity.position.set(lastGood.x, lastGood.y, lastGood.z);
+      if (bot.entity.velocity) bot.entity.velocity.set(0, 0, 0);
+    }
+    if (posFinite() && rotFinite()) {
+      lastGood = {
+        x: pos().x, y: pos().y, z: pos().z,
+        yaw: bot.entity.yaw, pitch: bot.entity.pitch,
+      };
+    }
+  }
 
   // Every rotation packet goes through here: finite yaw/pitch only,
   // yaw normalised to [-PI, PI], pitch clamped well inside the
-  // protocol range. A NaN/out-of-range rotation is exactly what
-  // Paper rejects as "Invalid move player packet".
+  // protocol range, turn rate clamped to 0.35 rad per call so we
+  // never snap 180 degrees in one packet, and force=true so
+  // mineflayer sets the rotation directly instead of running its
+  // smooth-look interpolation (round-1 suspect).
   function safeLook(yaw, pitch) {
-    if (!Number.isFinite(yaw) || !Number.isFinite(pitch)) return;
-    let y = yaw % (Math.PI * 2);
-    if (y > Math.PI) y -= Math.PI * 2;
-    if (y < -Math.PI) y += Math.PI * 2;
-    const p = Math.max(-1.4, Math.min(1.4, pitch));
-    try { bot.look(y, p, false); } catch (e) {}
+    if (!Number.isFinite(yaw) || !Number.isFinite(pitch) || !rotFinite()) return;
+    const delta = wrapYaw(wrapYaw(yaw) - bot.entity.yaw);
+    const step = Math.max(-0.35, Math.min(0.35, delta));
+    const y = wrapYaw(bot.entity.yaw + step);
+    try { bot.look(y, clampPitch(pitch), true); } catch (e) {}
   }
 
   function lookTowards(x, z, pitch) {
@@ -282,8 +355,10 @@ function startHumanBehaviour(bot) {
   }
 
   function lookAround() {
-    if (!posFinite()) return;
-    safeLook(rand(-Math.PI, Math.PI), rand(-0.35, 0.25));
+    if (!posFinite() || !rotFinite()) return;
+    // Small human glance from where we already face — never a
+    // random full turn in a single packet.
+    safeLook(bot.entity.yaw + rand(-0.8, 0.8), rand(-0.35, 0.25));
     if (Math.random() < 0.5) { try { bot.swingArm(); } catch (e) {} }
   }
 
@@ -309,8 +384,11 @@ function startHumanBehaviour(bot) {
     sprinting = false;
     sneaking = false;
     lookTowards(target.x, target.z);
+    // Rotation first, forward from the next tick: never change
+    // facing and start moving in the same packet burst.
+    walkForwardAt = now() + 450;
     try {
-      bot.setControlState('forward', true);
+      bot.setControlState('forward', false);
       bot.setControlState('sprint', false);
       bot.setControlState('sneak', false);
       bot.setControlState('left', false);
@@ -365,15 +443,75 @@ function startHumanBehaviour(bot) {
     try { bot.chat(pick(CHAT_LINES)); } catch (e) {}
   }
 
-  clearControls(); // settle period: no controls, no look, just stand
-  log('behaviour: settling 20s before first movement');
+  // Ground chunk loaded? blockAt returns null for unloaded chunks.
+  function groundLoaded() {
+    try { return !!bot.blockAt(pos().offset(0, -1, 0)); } catch (e) { return false; }
+  }
+
+  function enterSettle(ms, why) {
+    mode = 'settle';
+    settleStart = now();
+    modeUntil = settleStart + ms;
+    stableTicks = 0;
+    lastPos = null;
+    clearControls();
+    // Physics off while settling: no simulated fall through an
+    // unloaded spawn chunk, no move packets from the physics loop.
+    try { bot.physicsEnabled = false; } catch (e) {}
+    log('behaviour: settle ' + Math.round(ms / 1000) + 's (' + why + ') ' + fmtDiag(bot, 'settle'));
+  }
+
+  // Server teleport/respawn: position was just forced — re-settle
+  // before moving again instead of trusting the new spot instantly.
+  function onForcedMove() {
+    if (!alive) return;
+    log('behaviour: forcedMove (teleport) ' + fmtDiag(bot, 'teleport'));
+    sanitiseEntity();
+    enterSettle(10000, 'after teleport');
+  }
+  bot.on('forcedMove', onForcedMove);
+
+  sanitiseEntity();
+  enterSettle(30000, 'spawn');
   const tick = setInterval(() => {
     if (!alive || !bot.entity) return;
     try {
+      sanitiseEntity();
       if (!posFinite()) { clearControls(); return; }
       if (mode === 'settle') {
         clearControls();
-        if (now() > modeUntil) { log('behaviour: settle done, starting idle/walk'); startIdle(); }
+        // Track position stability across ticks (400ms each).
+        const p = pos();
+        if (lastPos && Math.hypot(p.x - lastPos.x, p.y - lastPos.y, p.z - lastPos.z) < 0.01) {
+          stableTicks++;
+        } else stableTicks = 0;
+        lastPos = { x: p.x, y: p.y, z: p.z };
+        const waited = now() - settleStart;
+        const ready = now() > modeUntil && stableTicks >= 10 && groundLoaded();
+        if (!ready && waited < 75000) return;
+        if (!ready) log('behaviour: settle max-wait hit, probing anyway stableTicks='
+          + stableTicks + ' groundLoaded=' + groundLoaded());
+        // Probe: physics back on, one tiny forced look, then wait.
+        try { bot.physicsEnabled = true; } catch (e) {}
+        diag = fmtDiag(bot, 'pre-move');
+        log('behaviour: settle done, probe look ' + diag);
+        mode = 'probe';
+        modeUntil = now() + 6000;
+        if (rotFinite()) {
+          try {
+            bot.look(wrapYaw(bot.entity.yaw + 0.05),
+              clampPitch(bot.entity.pitch), true);
+          } catch (e) {}
+        }
+        return;
+      }
+      if (mode === 'probe') {
+        clearControls();
+        if (now() > modeUntil) {
+          diag = fmtDiag(bot, 'probe-ok');
+          log('behaviour: probe survived 6s, starting idle/walk ' + diag);
+          startIdle();
+        }
         return;
       }
       // low health: stop, sneak, eat if possible — don't die pointlessly
@@ -393,7 +531,7 @@ function startHumanBehaviour(bot) {
           clearControls(); lookAround(); startIdle(); return;
         }
         lookTowards(target.x, target.z);
-        bot.setControlState('forward', true);
+        bot.setControlState('forward', now() >= walkForwardAt);
         bot.setControlState('sprint', false);
         bot.setControlState('sneak', false);
         bot.setControlState('left', false);
@@ -421,6 +559,7 @@ function startHumanBehaviour(bot) {
     alive = false;
     clearInterval(tick);
     clearInterval(lookTimer);
+    try { bot.removeListener('forcedMove', onForcedMove); } catch (e) {}
     clearControls();
   };
 }
