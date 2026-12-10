@@ -16,4 +16,4 @@ services:
       - key: TARGET_ADDRESS
         value: bosscitybd2.aternos.me:28759
       - key: TARGET_VERSION
-        value: "26.4"
+        value: "26.3"
