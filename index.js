@@ -1,4 +1,4 @@
-// Keeper bot for bosscitybd2.aternos.me:28759 (PaperMC 26.4, cracked, whitelist off)
+// Keeper bot for bosscitybd2.aternos.me:28759 (PaperMC 26.3, cracked, whitelist off)
 // Separate Render service: keeps the Aternos server from auto-stopping when empty.
 // Does not touch bosscitybd / minehut-bots-fra.
 //
@@ -18,6 +18,22 @@
 //    when another player is online, at most every ~10-20 min)
 //  - single connection only; reconnect backoff >= 60s, 5 min after a
 //    kick/throttle — no fast join-leave churn
+//
+// Placeholder guard (2026-12-10): while the real server is offline,
+// Aternos answers with a placeholder/offline server that happily
+// spawns the bot — state=spawned, but it is NOT the real world, and
+// the bot then never notices when the real server comes Online
+// (verified 12:04 +06: server Online, bot stuck in placeholder,
+// no join, server auto-stopped). So:
+//  - spawn position outside the house area (x -50..70, z -50..70,
+//    y 40..120; real spawn is 10,67,18) = placeholder: wait 30s
+//    (re-checking position), then quit and reconnect after 20s.
+//  - a system message mentioning the server being offline triggers
+//    the same placeholder escape.
+//  - safety net wherever it spawned: every 4 min gracefully quit
+//    and reconnect after 20s, so a placeholder trap can delay the
+//    real join by at most ~4 min, and on the real server the bot
+//    is back long before the ~6 min empty-server auto-stop.
 const http = require('http');
 const mineflayer = require('mineflayer');
 
@@ -74,6 +90,10 @@ function connect() {
   let settled = false;
   let longCooldown = false;
   let stopBehaviour = null;
+  let reconnectWait = null;   // explicit wait for placeholder/recycle quits
+  let placeholderTimer = null;
+  let recycleTimer = null;
+  let placeholderSuspected = false; // offline system message seen pre-spawn
   const bot = mineflayer.createBot({
     host: HOST, port: PORT, username: USERNAME, auth: 'offline', version: VERSION,
     checkTimeoutInterval: 60 * 1000,
@@ -84,12 +104,17 @@ function connect() {
     connecting = false;
     state = 'disconnected';
     clearTimeout(spawnTimeout);
+    clearTimeout(placeholderTimer);
+    clearTimeout(recycleTimer);
     if (stopBehaviour) stopBehaviour();
     // Ban-safe pacing: never churn. Only throttle/ban/whitelist kicks get
     // the long cool-down; a plain "target unreachable" kick while Aternos
     // is offline must retry in 60s or the bot misses the short window
     // after the owner presses Start (auto-stop takes only minutes).
-    const wait = longCooldown ? 5 * 60 * 1000 : 60 * 1000;
+    // Placeholder/recycle quits set reconnectWait=20s explicitly: those
+    // are planned, slow cycles (30s/4min connected), not churn.
+    const wait = reconnectWait !== null ? reconnectWait
+      : longCooldown ? 5 * 60 * 1000 : 60 * 1000;
     log(`disconnected (${reason}); reconnect in ${wait / 1000}s`);
     setTimeout(connect, wait);
   }
@@ -104,14 +129,88 @@ function connect() {
     setTimeout(() => finish('spawn-timeout'), 10000);
   }, 90000);
 
+  // Real world = house area around spawn 10,67,18. The Aternos
+  // placeholder spawns the bot somewhere unrelated (or at 0,0,0).
+  function inRealWorld() {
+    const p = bot.entity && bot.entity.position;
+    return !!(p && Number.isFinite(p.x) && Number.isFinite(p.y) && Number.isFinite(p.z)
+      && p.x >= -50 && p.x <= 70 && p.z >= -50 && p.z <= 70
+      && p.y >= 40 && p.y <= 120);
+  }
+
+  // Planned graceful quit + reconnect after 20s. 'end' may not fire
+  // through ViaProxy, so force-settle after 10s like the kick path.
+  function quitAndReconnect(reason) {
+    if (settled) return;
+    reconnectWait = 20 * 1000;
+    state = 'recycling';
+    log(reason + ': quitting gracefully, reconnect in 20s');
+    try { bot.quit(); } catch (e) {}
+    setTimeout(() => finish(reason), 10000);
+  }
+
+  // Safety net: wherever we spawned, recycle every 4 minutes. On the
+  // real server we are back in ~20s+login, well inside the ~6 min
+  // empty-server auto-stop; in a placeholder we escape within 4 min
+  // of the real server coming Online.
+  function scheduleRecycle() {
+    clearTimeout(recycleTimer);
+    recycleTimer = setTimeout(() => quitAndReconnect('recycle-4min'), 4 * 60 * 1000);
+  }
+
+  function enterRealWorld() {
+    state = 'spawned';
+    lastError = '-';
+    log('SPAWN OK (real world) version=' + VERSION + ' pos=' + bot.entity.position.toString());
+    if (!stopBehaviour) stopBehaviour = startHumanBehaviour(bot);
+    scheduleRecycle();
+  }
+
+  // Placeholder escape: wait 30s, re-check position first (the spawn
+  // position packet can settle late); only quit if still outside.
+  function handlePlaceholder(why) {
+    if (settled || placeholderTimer) return;
+    state = 'placeholder';
+    lastError = 'placeholder:' + why;
+    log('PLACEHOLDER suspected (' + why + ') pos='
+      + (bot.entity ? bot.entity.position.toString() : '?')
+      + '; re-checking in 30s');
+    placeholderTimer = setTimeout(() => {
+      placeholderTimer = null;
+      if (settled) return;
+      if (inRealWorld() && !placeholderSuspected) {
+        log('placeholder check: position now inside house area, staying');
+        enterRealWorld();
+      } else {
+        quitAndReconnect('placeholder-escape');
+      }
+    }, 30000);
+    scheduleRecycle();
+  }
+
   bot.once('login', () => log('LOGIN ok version=' + VERSION));
   bot.once('spawn', () => {
     spawned = true;
-    state = 'spawned';
-    lastError = '-';
     clearTimeout(spawnTimeout);
-    log('SPAWN OK version=' + VERSION + ' pos=' + bot.entity.position.toString());
-    stopBehaviour = startHumanBehaviour(bot);
+    if (placeholderSuspected) handlePlaceholder('offline-message');
+    else if (inRealWorld()) enterRealWorld();
+    else handlePlaceholder('pos-outside-house-area');
+  });
+  // System/game-info messages only — player chat must never trigger
+  // this. Log them (diagnosis) and escape if they say the server is
+  // offline / a placeholder.
+  bot.on('message', (jsonMsg, position) => {
+    try {
+      if (position !== 'system' && position !== 'game_info') return;
+      const text = String(jsonMsg && jsonMsg.toString ? jsonMsg.toString() : jsonMsg)
+        .replace(/\s+/g, ' ').trim().slice(0, 300);
+      if (!text) return;
+      log('SYSTEM MSG:', text);
+      if (/server is offline|currently offline|offline server|placeholder|not (yet )?online|server (is )?starting/i.test(text)) {
+        placeholderSuspected = true;
+        if (spawned) handlePlaceholder('offline-message');
+      }
+    } catch (e) {}
   });
   bot.on('kicked', (r) => {
     const text = String(r).slice(0, 500);
