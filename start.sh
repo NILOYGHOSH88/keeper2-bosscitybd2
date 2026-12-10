@@ -23,11 +23,10 @@ PROXY_DIR="$VENDOR_DIR/viaproxy"
 JRE_DIR="$VENDOR_DIR/jre"
 VIAPROXY_PINNED="${VIAPROXY_VERSION:-3.4.14}"
 PROXY_PORT="${VIAPROXY_PORT:-25568}"
-TARGET_ADDRESS="${TARGET_ADDRESS:-bosscitybd2.aternos.me:28759}"
-TARGET_VERSION="${TARGET_VERSION:-26.3}"
-# Server moved 26.4 -> 26.3 on 2026-12-10; a stale 26.4 env var on
-# Render would break ViaProxy translation, so force 26.3.
-[ "$TARGET_VERSION" = "26.4" ] && TARGET_VERSION="26.3"
+# Force target: stale Render env vars (old server address / 1.16.5 /
+# 26.4) must never override. Server is bosscitybd2 on PaperMC 26.3.
+TARGET_ADDRESS="bosscitybd2.aternos.me:28759"
+TARGET_VERSION="26.3"
 
 mkdir -p "$PROXY_DIR"
 PIDS=()
@@ -42,7 +41,7 @@ trap cleanup EXIT INT TERM
 # (Render health check + UptimeRobot). It retries connecting to the
 # proxy until ViaProxy is up.
 echo "[start] starting keeper bot + health server on PORT=${PORT:-10000}"
-node --max-old-space-size=96 index.js &
+node --max-old-space-size=64 index.js &
 PIDS+=($!)
 BOT_PID=$!
 
@@ -97,7 +96,7 @@ echo "[start] launching ViaProxy (target ${TARGET_ADDRESS}, version ${TARGET_VER
 (
   cd "$PROXY_DIR"
   while true; do
-    "$JAVA_BIN" -Xms64M -Xmx256M -XX:+UseSerialGC -jar ViaProxy.jar cli --bind-address "127.0.0.1:${PROXY_PORT}" --target-address "${TARGET_ADDRESS}" --target-version "${TARGET_VERSION}" --proxy-online-mode false --auth-method NONE --connect-timeout 30000 >> "$PROXY_DIR/viaproxy.log" 2>&1
+    "$JAVA_BIN" -Xms64M -Xmx288M -XX:+UseSerialGC -XX:MaxMetaspaceSize=64M -jar ViaProxy.jar cli --bind-address "127.0.0.1:${PROXY_PORT}" --target-address "${TARGET_ADDRESS}" --target-version "${TARGET_VERSION}" --proxy-online-mode false --auth-method NONE --connect-timeout 30000 >> "$PROXY_DIR/viaproxy.log" 2>&1
     echo "[start] ViaProxy exited rc=$?; last log lines:" >&2
     tail -15 "$PROXY_DIR/viaproxy.log" >&2 || true
     echo "[start] restarting ViaProxy in 10s" >&2
