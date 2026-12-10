@@ -116,8 +116,14 @@ function connect() {
   bot.on('kicked', (r) => {
     const text = String(r).slice(0, 500);
     lastError = 'kicked:' + text.replace(/\s+/g, ' ').slice(0, 160);
+    // Only throttle/ban/whitelist get the 5 min cool-down. An
+    // "Invalid move player packet" kick must retry in 60s, or the
+    // empty Aternos server auto-stops before the bot returns.
     if (/throttl|too fast|banned|whitelist|not whitelisted/i.test(text)) longCooldown = true;
     log('KICKED:', text);
+    // A kick does not always produce an 'end' event through ViaProxy;
+    // force-settle so the 60s reconnect can never wedge.
+    setTimeout(() => finish('kicked'), 10000);
   });
   bot.on('error', (e) => {
     lastError = 'error:' + String(e && e.message).replace(/\s+/g, ' ').slice(0, 160);
@@ -130,8 +136,11 @@ function connect() {
 function startHumanBehaviour(bot) {
   let alive = true;
   let target = null;          // {x,z} current walk goal
-  let mode = 'idle';          // idle | walk
-  let modeUntil = 0;
+  // settle: stand perfectly still after spawn while chunks load.
+  // Moving/looking before the spawn chunk settles produced Paper's
+  // "Invalid move player packet" kick ~9s after join (2026-12-10).
+  let mode = 'settle';        // settle | idle | walk
+  let modeUntil = Date.now() + 20000;
   let sprinting = false;
   let sneaking = false;
   let lastChat = Date.now();
@@ -147,14 +156,35 @@ function startHumanBehaviour(bot) {
     sprinting = false; sneaking = false;
   }
 
+  function posFinite() {
+    const p = pos();
+    return p && Number.isFinite(p.x) && Number.isFinite(p.y) && Number.isFinite(p.z);
+  }
+
+  // Every rotation packet goes through here: finite yaw/pitch only,
+  // yaw normalised to [-PI, PI], pitch clamped well inside the
+  // protocol range. A NaN/out-of-range rotation is exactly what
+  // Paper rejects as "Invalid move player packet".
+  function safeLook(yaw, pitch) {
+    if (!Number.isFinite(yaw) || !Number.isFinite(pitch)) return;
+    let y = yaw % (Math.PI * 2);
+    if (y > Math.PI) y -= Math.PI * 2;
+    if (y < -Math.PI) y += Math.PI * 2;
+    const p = Math.max(-1.4, Math.min(1.4, pitch));
+    try { bot.look(y, p, false); } catch (e) {}
+  }
+
   function lookTowards(x, z, pitch) {
+    if (!posFinite() || !Number.isFinite(x) || !Number.isFinite(z)) return;
     const dx = x - pos().x, dz = z - pos().z;
+    if (Math.abs(dx) < 0.01 && Math.abs(dz) < 0.01) return; // already there
     const yaw = Math.atan2(-dx, dz); // MC yaw: 0 = +z (south)
-    try { bot.look(yaw, pitch !== undefined ? pitch : rand(-0.15, 0.1), false); } catch (e) {}
+    safeLook(yaw, pitch !== undefined ? pitch : rand(-0.15, 0.1));
   }
 
   function lookAround() {
-    try { bot.look(rand(0, Math.PI * 2), rand(-0.35, 0.25), false); } catch (e) {}
+    if (!posFinite()) return;
+    safeLook(rand(-Math.PI, Math.PI), rand(-0.35, 0.25));
     if (Math.random() < 0.5) { try { bot.swingArm(); } catch (e) {} }
   }
 
@@ -172,14 +202,20 @@ function startHumanBehaviour(bot) {
     target = chooseTarget();
     mode = 'walk';
     modeUntil = now() + rand(8000, 25000);
-    sprinting = Math.random() < 0.18;          // occasional short sprint burst
-    sneaking = !sprinting && Math.random() < 0.12;
+    // Gentle, packet-safe walking only: plain forward at walk pace.
+    // No sprint, no sneak+forward, no strafe — combined control
+    // states through ViaProxy translation are what got the bot
+    // kicked for an invalid move packet. Still human: varied
+    // destinations, pauses, looking around, rare little jumps.
+    sprinting = false;
+    sneaking = false;
     lookTowards(target.x, target.z);
     try {
       bot.setControlState('forward', true);
-      bot.setControlState('sprint', sprinting);
-      bot.setControlState('sneak', sneaking);
-      if (Math.random() < 0.25) bot.setControlState(Math.random() < 0.5 ? 'left' : 'right', true);
+      bot.setControlState('sprint', false);
+      bot.setControlState('sneak', false);
+      bot.setControlState('left', false);
+      bot.setControlState('right', false);
     } catch (e) {}
   }
 
@@ -230,10 +266,17 @@ function startHumanBehaviour(bot) {
     try { bot.chat(pick(CHAT_LINES)); } catch (e) {}
   }
 
-  startIdle();
+  clearControls(); // settle period: no controls, no look, just stand
+  log('behaviour: settling 20s before first movement');
   const tick = setInterval(() => {
     if (!alive || !bot.entity) return;
     try {
+      if (!posFinite()) { clearControls(); return; }
+      if (mode === 'settle') {
+        clearControls();
+        if (now() > modeUntil) { log('behaviour: settle done, starting idle/walk'); startIdle(); }
+        return;
+      }
       // low health: stop, sneak, eat if possible — don't die pointlessly
       if (bot.health !== undefined && bot.health <= 8) {
         if (mode !== 'idle') startIdle();
@@ -252,15 +295,17 @@ function startHumanBehaviour(bot) {
         }
         lookTowards(target.x, target.z);
         bot.setControlState('forward', true);
-        bot.setControlState('sprint', sprinting);
-        bot.setControlState('sneak', sneaking);
-        // hop over blocks / little human jumps
+        bot.setControlState('sprint', false);
+        bot.setControlState('sneak', false);
+        bot.setControlState('left', false);
+        bot.setControlState('right', false);
+        // hop over a block only when actually blocked; rare idle hop
         if (bot.entity.isCollidedHorizontally && bot.entity.onGround) {
           bot.setControlState('jump', true);
-          setTimeout(() => { try { bot.setControlState('jump', false); } catch (e) {} }, rand(180, 320));
-        } else if (Math.random() < 0.02 && bot.entity.onGround) {
+          setTimeout(() => { try { bot.setControlState('jump', false); } catch (e) {} }, 180);
+        } else if (Math.random() < 0.005 && bot.entity.onGround) {
           bot.setControlState('jump', true);
-          setTimeout(() => { try { bot.setControlState('jump', false); } catch (e) {} }, 200);
+          setTimeout(() => { try { bot.setControlState('jump', false); } catch (e) {} }, 160);
         }
         if (Math.random() < 0.03) bot.swingArm();
       } else { // idle
